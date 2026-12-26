@@ -38,16 +38,19 @@ env/
 .DS_Store
 Thumbs.db
 
-# Flask
-instance/
-.webassets-cache
-
-# Environment variables
+# Environment variables (NEVER upload real keys or passwords)
 .env
 .env.local
 
-# Logs
+# Logs & Cache
 *.log
-
-# Cache
 .cache/
+.pytest_cache/
+
+# Local market data & backups (stored on disk/VPS, not in Git)
+data/
+backups/
+*.parquet
+*.csv
+*.sqlite
+*.db

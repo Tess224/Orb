@@ -1,0 +1,24 @@
+# Core schemas & settings
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.1
+
+# Exchange connections (Binance & Hyperliquid)
+aiohttp>=3.11.0
+websockets>=13.0
+
+# Database (PostgreSQL) & Parquet storage (for SOL order book)
+asyncpg>=0.30.0
+psycopg[binary]>=3.2.0
+pyarrow>=18.0.0
+
+# Math, data analysis & prediction models
+numpy>=2.0.0
+pandas>=2.2.0
+scipy>=1.14.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+
+# Automated tests
+pytest>=8.3.0
+pytest-asyncio>=0.24.0
