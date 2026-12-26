@@ -6,6 +6,14 @@ python-dotenv>=1.0.1
 # Exchange connections (Binance & Hyperliquid)
 aiohttp>=3.11.0
 websockets>=13.0
+ccxt>=4.4.0
+tenacity>=9.0.0
+
+# Research database (fast queries on Parquet files)
+duckdb>=1.1.0
+
+# Volatility models (GARCH)
+arch>=7.0.0
 
 # Database (PostgreSQL) & Parquet storage (for SOL order book)
 asyncpg>=0.30.0
