@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -46,8 +46,15 @@ class Settings(BaseSettings):
     hyperliquid_ws_url: str = "wss://api.hyperliquid.xyz/ws"
 
     # SOL full L2 order-book settings (locked at 250ms for V1)
-    sol_l2_binance_speed_ms: Literal[100, 250, 500] = 250
+    sol_l2_binance_speed_ms: int = 250
     sol_l2_checkpoint_interval_sec: int = 300
+
+    @field_validator("sol_l2_binance_speed_ms")
+    @classmethod
+    def validate_sol_speed(cls, v: int) -> int:
+        if v not in (100, 250, 500):
+            raise ValueError("SOL_L2_BINANCE_SPEED_MS must be 100, 250, or 500")
+        return v
 
     # Telegram stale-feed alerts
     telegram_bot_token: str = ""
