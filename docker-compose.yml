@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: orb-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-orb}
+      POSTGRES_USER: ${POSTGRES_USER:-orb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-to-a-strong-password}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - orb_pgdata:/var/lib/postgresql/data
+      - ./orb/storage/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orb} -d ${POSTGRES_DB:-orb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  recorder:
+    build: .
+    container_name: orb-recorder
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orb}:${POSTGRES_PASSWORD:-change-me-to-a-strong-password}@postgres:5432/${POSTGRES_DB:-orb}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+
+volumes:
+  orb_pgdata:
