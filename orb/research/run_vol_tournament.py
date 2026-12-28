@@ -118,11 +118,12 @@ def main() -> None:
         diagnostics_out[f"{h}h"] = {}
         for sym in SYMBOLS:
             df_t = per_sym_panels[sym]
-            val_mask = (
+            val_mask = np.asarray(
                 (df_t.index >= train_end)
                 & (df_t.index < val_end)
-                & ((df_t.index + pd.Timedelta(hours=h)) <= val_end)
-            ).to_numpy(dtype=bool)
+                & ((df_t.index + pd.Timedelta(hours=h)) <= val_end),
+                dtype=bool,
+            )
             eval_mask = val_mask & non_overlapping_mask(df_t.index, h)
             diag = compute_honesty_diagnostics(
                 df_t,

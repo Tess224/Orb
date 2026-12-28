@@ -468,7 +468,7 @@ def non_overlapping_mask(index: pd.DatetimeIndex, horizon_hours: int) -> np.ndar
     """Return True on non-overlapping anchor timestamps (1h=every h, 4h=0/4/8.., 24h=00:00)."""
     if horizon_hours == 1:
         return np.ones(len(index), dtype=bool)
-    return (index.hour % horizon_hours == 0).to_numpy(dtype=bool)
+    return np.asarray(index.hour % horizon_hours == 0, dtype=bool)
 
 
 @dataclass
@@ -523,8 +523,8 @@ def evaluate_all_models(
 ) -> tuple[dict[str, dict[int, float]], dict[str, dict[int, np.ndarray]], np.ndarray]:
     """Run all 6 volatility models on one asset and return validation QLIKE scores."""
     df_t = attach_future_realized_variance(df, horizons=horizons)
-    train_mask = (df_t.index < train_end_utc).to_numpy(dtype=bool)
-    val_mask = ((df_t.index >= train_end_utc) & (df_t.index < val_end_utc)).to_numpy(dtype=bool)
+    train_mask = np.asarray(df_t.index < train_end_utc, dtype=bool)
+    val_mask = np.asarray((df_t.index >= train_end_utc) & (df_t.index < val_end_utc), dtype=bool)
 
     season = fit_weekly_seasonality(df_t.loc[train_mask])
 
@@ -541,7 +541,7 @@ def evaluate_all_models(
     for h in horizons:
         non_ov = non_overlapping_mask(df_t.index, h)
         # Ensure future window ends strictly before val_end_utc (never touches holdout!)
-        window_ok = (df_t.index + pd.Timedelta(hours=h) <= val_end_utc).to_numpy(dtype=bool)
+        window_ok = np.asarray((df_t.index + pd.Timedelta(hours=h)) <= val_end_utc, dtype=bool)
         eval_mask = val_mask & non_ov & window_ok
         rv_target = df_t[f"target_rv_{h}h"].to_numpy(dtype=float)
         for model_name, f_map in forecasts.items():
