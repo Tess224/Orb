@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any, Literal
 import aiohttp
 import websockets
 
-from orb.core.assets import ALL_ASSETS, Venue, from_venue_symbol
+from orb.core.assets import ALL_ASSETS, Venue, from_venue_symbol, get_full_l2_assets
+from orb.storage.parquet_l2 import L2EventRecord, ParquetL2Writer
 from orb.core.config import Settings
 from orb.core.schemas import Candle1m, FundingRate, MarketContext1m
 from orb.data.aggregators import (
@@ -234,10 +235,13 @@ class HyperliquidCollector:
         settings: Settings,
         db: Database,
         health: StreamHealthTracker,
+        l2_writer: ParquetL2Writer | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
         self._health = health
+        self._l2_writer = l2_writer
+        self._full_l2_symbols = {a.symbol for a in get_full_l2_assets()}
         self._info_url = settings.hyperliquid_info_url
         self._ws_url = settings.hyperliquid_ws_url
         self._book_agg = OrderbookMinuteAggregator()
@@ -449,6 +453,22 @@ class HyperliquidCollector:
             if parsed is not None:
                 symbol, ev_time, bids, asks = parsed
                 self._health.record_event(Venue.HYPERLIQUID, "ws_public", ev_time)
+                if self._l2_writer is not None and symbol in self._full_l2_symbols:
+                    ts_ms = int(data.get("time") or int(ev_time.timestamp() * 1000))
+                    self._l2_writer.append(
+                        L2EventRecord(
+                            venue=Venue.HYPERLIQUID.value,
+                            symbol=symbol,
+                            event_type="snapshot",
+                            event_time_ms=ts_ms,
+                            ingested_time_ms=int(time.time() * 1000),
+                            first_update_id=ts_ms,
+                            final_update_id=ts_ms,
+                            prev_final_update_id=0,
+                            bids_json=json.dumps(bids, separators=(",", ":")),
+                            asks_json=json.dumps(asks, separators=(",", ":")),
+                        )
+                    )
                 done = self._book_agg.on_book_update(
                     Venue.HYPERLIQUID, symbol, ev_time, bids, asks, has_depth=True
                 )

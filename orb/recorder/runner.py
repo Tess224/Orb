@@ -18,10 +18,12 @@ import aiohttp
 from orb.core.assets import Venue
 from orb.core.config import get_settings
 from orb.core.schemas import RecorderHealth
+from orb.data.exchanges.binance_sol_l2 import BinanceSolL2Collector
 from orb.data.exchanges.binance_ws import BinanceCollector
 from orb.data.exchanges.hyperliquid_ws import HyperliquidCollector
 from orb.monitoring.alerts import TelegramAlerter
 from orb.storage.db import Database
+from orb.storage.parquet_l2 import ParquetL2Writer
 
 logger = logging.getLogger(__name__)
 
@@ -170,8 +172,23 @@ async def run_recorder() -> None:
     health.register(Venue.HYPERLIQUID, "ws_public")
     health.register(Venue.HYPERLIQUID, "rest_context_1m")
 
+    def _on_l2_drop(venue_str: str, count: int) -> None:
+        v = Venue(venue_str)
+        health.record_drop(v, "l2_parquet_buffer", count)
+
+    l2_writer = ParquetL2Writer(
+        base_dir=settings.orb_data_dir / "l2",
+        on_drop=_on_l2_drop,
+    )
+    binance_sol_l2 = BinanceSolL2Collector(
+        settings=settings, writer=l2_writer, health=health
+    )
+    health.register(Venue.BINANCE, binance_sol_l2.stream_name)
+
     binance = BinanceCollector(settings=settings, db=db, health=health)
-    hyperliquid = HyperliquidCollector(settings=settings, db=db, health=health)
+    hyperliquid = HyperliquidCollector(
+        settings=settings, db=db, health=health, l2_writer=l2_writer
+    )
 
     async with aiohttp.ClientSession() as session:
         alerter = TelegramAlerter(
@@ -193,12 +210,18 @@ async def run_recorder() -> None:
         tasks = [
             asyncio.create_task(binance.run_ws(stop_event), name="binance_ws"),
             asyncio.create_task(binance.run_rest_poller(session, stop_event), name="binance_rest"),
+            asyncio.create_task(
+                binance_sol_l2.run(session, stop_event), name="binance_sol_l2"
+            ),
             asyncio.create_task(hyperliquid.run_ws(stop_event), name="hyperliquid_ws"),
             asyncio.create_task(
                 hyperliquid.run_rest_poller(session, stop_event), name="hyperliquid_rest"
             ),
             asyncio.create_task(
                 hyperliquid.backfill_1h_candles(session, stop_event), name="hyperliquid_1h_backfill"
+            ),
+            asyncio.create_task(
+                l2_writer.run_flush_loop(stop_event), name="l2_parquet_flush"
             ),
             asyncio.create_task(
                 _watchdog_loop(health, db, alerter, stop_event), name="health_watchdog"
@@ -217,6 +240,8 @@ async def run_recorder() -> None:
             try:
                 await binance.shutdown_flush()
                 await hyperliquid.shutdown_flush()
+                flushed_l2 = await asyncio.to_thread(l2_writer.flush)
+                logger.info("Flushed %d remaining L2 records to Parquet", flushed_l2)
             except Exception as exc:
                 logger.error("Error flushing buckets during shutdown: %s", exc)
             await db.close()
