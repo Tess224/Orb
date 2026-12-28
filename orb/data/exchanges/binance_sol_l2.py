@@ -134,10 +134,9 @@ class BinanceSolL2Collector:
         stop_event: asyncio.Event,
     ) -> None:
         """Stream Binance SOL depth diffs with sequence checks & 5-minute checkpoints."""
-        ws_url = (
-            f"{self._ws_base}/ws/"
-            f"{self._asset.binance_symbol.lower()}@depth@{self._speed_ms}ms"
-        )
+        # On Binance Futures, 250ms is the default @depth stream (no @250ms suffix)
+        suffix = "" if self._speed_ms == 250 else f"@{self._speed_ms}ms"
+        ws_url = f"{self._ws_base}/ws/{self._asset.binance_symbol.lower()}@depth{suffix}"
         backoff = 2.0
 
         while not stop_event.is_set():
