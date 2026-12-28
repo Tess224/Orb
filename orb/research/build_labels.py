@@ -138,7 +138,11 @@ def main() -> None:
 
         m_ts, m_high, m_low, m_close = _load_mark_1m_arrays(hist_root, sym, holdout_end_excl)
 
-        idx_ms = (panel.index.astype("int64") // 1_000_000).to_numpy(dtype=np.int64)
+        idx_ms = np.asarray(
+            (panel.index - pd.Timestamp("1970-01-01", tz="UTC"))
+            // pd.Timedelta(milliseconds=1),
+            dtype=np.int64,
+        )
         valid_hour = panel["is_valid_hour"].to_numpy(dtype=bool)
         eligible = panel["eligible"].to_numpy(dtype=bool)
         ref_closes = panel["close"].to_numpy(dtype=np.float64)
