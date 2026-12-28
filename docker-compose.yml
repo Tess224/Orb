@@ -18,7 +18,7 @@ services:
       timeout: 5s
       retries: 5
 
-    recorder:
+  recorder:
     build: .
     container_name: orb-recorder
     command: ["python", "-m", "orb.recorder.runner"]
