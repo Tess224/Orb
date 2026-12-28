@@ -18,10 +18,11 @@ services:
       timeout: 5s
       retries: 5
 
-  recorder:
+    recorder:
     build: .
     container_name: orb-recorder
-    restart: "no"
+    command: ["python", "-m", "orb.recorder.runner"]
+    restart: unless-stopped
     env_file:
       - .env
     environment:
