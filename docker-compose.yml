@@ -35,4 +35,4 @@ services:
       - ./data:/app/data
 
 volumes:
-  orb_pgdata:
+  orb_pgdat:a
