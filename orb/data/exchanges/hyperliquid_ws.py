@@ -326,7 +326,7 @@ class HyperliquidCollector:
         while not stop_event.is_set():
             ping_task: asyncio.Task[None] | None = None
             try:
-                                async with websockets.connect(
+                async with websockets.connect(
                     self._ws_url,
                     ping_interval=None,  # Hyperliquid expects JSON {"method": "ping"}
                     open_timeout=20,
@@ -370,15 +370,28 @@ class HyperliquidCollector:
                         len(ALL_ASSETS) * 3,
                     )
                     backoff = 3.0
+                    last_data_mono = time.monotonic()
                     ping_task = asyncio.create_task(self._heartbeat_loop(ws, stop_event))
 
                     while not stop_event.is_set():
+                        if ping_task.done():
+                            raise RuntimeError("Hyperliquid heartbeat stopped — reconnecting")
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         except asyncio.TimeoutError:
+                            if (time.monotonic() - last_data_mono) > 45.0:
+                                raise TimeoutError(
+                                    "Hyperliquid WS silent for >45s — forcing reconnect"
+                                )
                             continue
 
                         msg = json.loads(raw)
+                        if msg.get("channel") not in ("subscriptionResponse", "pong", None):
+                            last_data_mono = time.monotonic()
+                        elif (time.monotonic() - last_data_mono) > 45.0:
+                            raise TimeoutError(
+                                "Hyperliquid WS received only pongs for >45s — forcing reconnect"
+                            )
                         await self._handle_ws_message(msg, subscribe_time_ms)
 
             except asyncio.CancelledError:

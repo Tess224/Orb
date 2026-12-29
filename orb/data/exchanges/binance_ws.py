@@ -201,7 +201,7 @@ class BinanceCollector:
         self._rest_base = settings.binance_futures_rest_url.rstrip("/")
         self._ws_base = settings.binance_futures_ws_url.rstrip("/")
 
-        def _build_public_ws_url(self) -> str:
+    def _build_public_ws_url(self) -> str:
         # Post-April 2026 Binance split: depth streams live under /public/stream
         streams = [f"{a.binance_symbol.lower()}@depth5@500ms" for a in ALL_ASSETS]
         return f"{self._ws_base}/public/stream?streams={'/'.join(streams)}"
@@ -264,42 +264,74 @@ class BinanceCollector:
         logger.info("Synced %d Binance Futures instruments", len(rows))
 
     async def run_ws(self, stop_event: asyncio.Event) -> None:
-        """Maintain the Binance Futures combined WebSocket with auto-reconnect."""
-        url = self._build_combined_ws_url()
-        backoff = 2.0
+        """Run Binance /public (depth5) and /market (kline_1m + forceOrder) streams."""
+        await asyncio.gather(
+            self._run_stream_loop(
+                self._build_public_ws_url(),
+                stream_label="ws_public",
+                stop_event=stop_event,
+                mark_book_on_drop=True,
+            ),
+            self._run_stream_loop(
+                self._build_market_ws_url(),
+                stream_label="ws_market",
+                stop_event=stop_event,
+                mark_book_on_drop=False,
+            ),
+        )
 
+    async def _run_stream_loop(
+        self,
+        url: str,
+        stream_label: str,
+        stop_event: asyncio.Event,
+        mark_book_on_drop: bool,
+    ) -> None:
+        backoff = 2.0
         while not stop_event.is_set():
             try:
                 async with websockets.connect(
                     url,
                     ping_interval=20,
                     ping_timeout=20,
+                    open_timeout=20,
+                    close_timeout=10,
                     max_queue=2048,
                 ) as ws:
-                    logger.info("Connected to Binance Futures combined WebSocket")
+                    logger.info("Connected to Binance Futures WebSocket (%s)", stream_label)
                     backoff = 2.0
+                    last_data_mono = time.monotonic()
 
                     while not stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         except asyncio.TimeoutError:
+                            if (time.monotonic() - last_data_mono) > 45.0:
+                                raise TimeoutError(
+                                    f"Binance {stream_label} silent for >45s — forcing reconnect"
+                                )
                             continue
 
+                        last_data_mono = time.monotonic()
                         msg = json.loads(raw)
                         stream = str(msg.get("stream", ""))
                         data = msg.get("data")
                         if not isinstance(data, dict):
                             continue
 
-                        await self._handle_ws_message(stream, data)
+                        await self._handle_ws_message(stream_label, stream, data)
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._book_agg.mark_disconnected(Venue.BINANCE)
-                self._health.record_reconnect(Venue.BINANCE, "ws_combined")
+                if mark_book_on_drop:
+                    self._book_agg.mark_disconnected(Venue.BINANCE)
+                self._health.record_reconnect(Venue.BINANCE, stream_label)
                 logger.warning(
-                    "Binance WS disconnected (%s). Reconnecting in %.0fs...", exc, backoff
+                    "Binance %s disconnected (%s). Reconnecting in %.0fs...",
+                    stream_label,
+                    exc,
+                    backoff,
                 )
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=backoff)
@@ -307,11 +339,16 @@ class BinanceCollector:
                     pass
                 backoff = min(backoff * 2.0, 60.0)
 
-    async def _handle_ws_message(self, stream: str, data: dict[str, Any]) -> None:
+    async def _handle_ws_message(
+        self,
+        stream_label: str,
+        stream: str,
+        data: dict[str, Any],
+    ) -> None:
         now = _utc_now()
         event_ms = data.get("E")
         event_time = _ms_to_utc(event_ms) if event_ms is not None else now
-        self._health.record_event(Venue.BINANCE, "ws_combined", event_time)
+        self._health.record_event(Venue.BINANCE, stream_label, event_time)
 
         if "@kline_1m" in stream:
             parsed = parse_binance_kline(data)

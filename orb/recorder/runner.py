@@ -167,7 +167,7 @@ async def run_recorder() -> None:
     await db.connect()
 
     health = StreamHealthTracker(stale_after_seconds=settings.stale_feed_alert_seconds)
-        health.register(Venue.BINANCE, "ws_public")
+    health.register(Venue.BINANCE, "ws_public")
     health.register(Venue.BINANCE, "ws_market")
     health.register(Venue.BINANCE, "rest_context_1m")
     health.register(Venue.HYPERLIQUID, "ws_public")
