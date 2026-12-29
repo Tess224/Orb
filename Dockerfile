@@ -9,6 +9,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# OpenMP runtime required by LightGBM on slim Linux images
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy package metadata and source code
 COPY pyproject.toml README.md ./
 COPY orb ./orb
