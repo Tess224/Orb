@@ -34,5 +34,21 @@ services:
     volumes:
       - ./data:/app/data
 
+  predictor:
+    build: .
+    container_name: orb-predictor
+    command: ["python", "-m", "orb.prediction.live_service"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      DATABASE_URL: postgresql://${POSTGRES_USER:-orb}:${POSTGRES_PASSWORD:-change-me-to-a-strong-password}@postgres:5432/${POSTGRES_DB:-orb}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+
 volumes:
-  orb_pgdat:a
+  orb_pgdata:
