@@ -200,13 +200,17 @@ class BinanceCollector:
         self._rest_base = settings.binance_futures_rest_url.rstrip("/")
         self._ws_base = settings.binance_futures_ws_url.rstrip("/")
 
-    def _build_combined_ws_url(self) -> str:
-        streams: list[str] = ["!forceOrder@arr"]
-        for asset in ALL_ASSETS:
-            sym = asset.binance_symbol.lower()
-            streams.append(f"{sym}@kline_1m")
-            streams.append(f"{sym}@depth5@500ms")
-        return f"{self._ws_base}/stream?streams={'/'.join(streams)}"
+        def _build_public_ws_url(self) -> str:
+        # Post-April 2026 Binance split: depth streams live under /public/stream
+        streams = [f"{a.binance_symbol.lower()}@depth5@500ms" for a in ALL_ASSETS]
+        return f"{self._ws_base}/public/stream?streams={'/'.join(streams)}"
+
+    def _build_market_ws_url(self) -> str:
+        # Post-April 2026 Binance split: klines and liquidations live under /market/stream
+        streams = ["!forceOrder@arr"] + [
+            f"{a.binance_symbol.lower()}@kline_1m" for a in ALL_ASSETS
+        ]
+        return f"{self._ws_base}/market/stream?streams={'/'.join(streams)}"
 
     async def sync_instruments(self, session: aiohttp.ClientSession) -> None:
         """Load contract specs and funding intervals from Binance REST."""

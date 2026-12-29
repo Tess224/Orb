@@ -326,9 +326,11 @@ class HyperliquidCollector:
         while not stop_event.is_set():
             ping_task: asyncio.Task[None] | None = None
             try:
-                async with websockets.connect(
+                                async with websockets.connect(
                     self._ws_url,
                     ping_interval=None,  # Hyperliquid expects JSON {"method": "ping"}
+                    open_timeout=20,
+                    close_timeout=10,
                     max_queue=2048,
                 ) as ws:
                     subscribe_time_ms = int(time.time() * 1000)

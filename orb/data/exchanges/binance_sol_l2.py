@@ -134,9 +134,9 @@ class BinanceSolL2Collector:
         stop_event: asyncio.Event,
     ) -> None:
         """Stream Binance SOL depth diffs with sequence checks & 5-minute checkpoints."""
-        # On Binance Futures, 250ms is the default @depth stream (no @250ms suffix)
+               # Post-April 2026 Binance split: depth streams live under /public/ws; 250ms is default
         suffix = "" if self._speed_ms == 250 else f"@{self._speed_ms}ms"
-        ws_url = f"{self._ws_base}/ws/{self._asset.binance_symbol.lower()}@depth{suffix}"
+        ws_url = f"{self._ws_base}/public/ws/{self._asset.binance_symbol.lower()}@depth{suffix}"
         backoff = 2.0
 
         while not stop_event.is_set():
@@ -147,6 +147,8 @@ class BinanceSolL2Collector:
                     ws_url,
                     ping_interval=20,
                     ping_timeout=20,
+                    open_timeout=20,
+                    close_timeout=10,
                     max_queue=4096,
                 ) as ws:
                     logger.info(
@@ -157,13 +159,18 @@ class BinanceSolL2Collector:
                     backoff = 2.0
                     await self._fetch_checkpoint(session, event_type="snapshot")
                     last_checkpoint = time.monotonic()
+                    last_data_mono = time.monotonic()
 
                     while not stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         except asyncio.TimeoutError:
+                            if (time.monotonic() - last_data_mono) > 45.0:
+                                raise TimeoutError(
+                                    f"Binance {self._stream_name} silent for >45s — forcing reconnect"
+                                )
                             continue
-
+                        last_data_mono = time.monotonic()
                         data = json.loads(raw)
                         rec = parse_binance_depth_diff(self._asset.symbol, data)
                         if rec is None:
