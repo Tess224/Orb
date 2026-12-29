@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import signal
+import socket
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -271,8 +272,9 @@ async def send_telegram_text(
     bot_token: str,
     chat_id: str,
     text: str,
+    retries: int = 3,
 ) -> bool:
-    """Post a plain text message to Telegram (auto-splits if > 3900 chars, never raises)."""
+    """Post a plain text message to Telegram over IPv4 with retries (never raises)."""
     token = bot_token.strip()
     chat = chat_id.strip()
     if not token or not chat:
@@ -283,18 +285,25 @@ async def send_telegram_text(
     chunks = [text[i : i + 3900] for i in range(0, len(text), 3900)]
     ok_all = True
     for chunk in chunks:
-        try:
-            async with session.post(
-                url,
-                json={"chat_id": chat, "text": chunk},
-                timeout=aiohttp.ClientTimeout(total=10.0),
-            ) as resp:
-                if resp.status != 200:
+        sent = False
+        for attempt in range(retries):
+            try:
+                async with session.post(
+                    url,
+                    json={"chat_id": chat, "text": chunk},
+                    timeout=aiohttp.ClientTimeout(total=15.0),
+                ) as resp:
+                    if resp.status == 200:
+                        sent = True
+                        break
                     body = await resp.text()
                     logger.error("Telegram HTTP %d: %s", resp.status, body[:200])
-                    ok_all = False
-        except Exception as exc:
-            logger.error("Telegram send error: %s", exc)
+            except Exception as exc:
+                logger.warning("Telegram send attempt %d/%d failed: %s", attempt + 1, retries, exc)
+            if attempt < retries - 1:
+                await asyncio.sleep(1.5 * (attempt + 1))
+        if not sent:
+            logger.error("Telegram send failed after %d attempts.", retries)
             ok_all = False
     return ok_all
 
@@ -1059,7 +1068,7 @@ class LivePredictionService:
         self.load_frozen_artifacts()
         await self._db.connect()
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(family=socket.AF_INET)) as session:
                 if once:
                     now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
                     logger.info("Running single V1 live verification cycle for %s...", now_hour.isoformat())
