@@ -165,6 +165,7 @@ def _normalize_ts_ms(ts: np.ndarray) -> np.ndarray:
 
 def _aggregate_minute_slice(
     minute_ms: int,
+    agg_id: np.ndarray,
     ts: np.ndarray,
     px: np.ndarray,
     qty: np.ndarray,
@@ -178,8 +179,21 @@ def _aggregate_minute_slice(
     if n == 0:
         return
 
+    if n > 1 and bool(np.any(agg_id[1:] <= agg_id[:-1])):
+        _, uniq_idx = np.unique(agg_id, return_index=True)
+        uniq_idx.sort()
+        agg_id = agg_id[uniq_idx]
+        ts = ts[uniq_idx]
+        px = px[uniq_idx]
+        qty = qty[uniq_idx]
+        first_id = first_id[uniq_idx]
+        last_id = last_id[uniq_idx]
+        is_buyer_maker = is_buyer_maker[uniq_idx]
+        n = int(ts.size)
+
     if n > 1 and bool(np.any(ts[1:] < ts[:-1])):
         order = np.argsort(ts, kind="mergesort")
+        agg_id = agg_id[order]
         ts = ts[order]
         px = px[order]
         qty = qty[order]
@@ -327,7 +341,54 @@ def _aggregate_minute_slice(
     out_cols["amihud_count"].append(amihud_cnt)
 
 
+def _coalesce_duplicate_aggtrade_minutes(table: pa.Table) -> pa.Table:
+    """Merge duplicate ``open_time_ms`` rows if an out-of-order chunk split a minute."""
+    if table.num_rows <= 1:
+        return table
+    ts = table["open_time_ms"].to_numpy(zero_copy_only=False)
+    if not bool(np.any(ts[1:] == ts[:-1])):
+        return table
+
+    df = table.to_pandas()
+    sum_cols = {
+        "buy_base", "sell_base", "buy_quote", "sell_quote",
+        "agg_trade_count", "buy_trade_count", "sell_trade_count", "raw_fill_count",
+        "mid_buy_quote", "mid_sell_quote", "large_buy_quote", "large_sell_quote",
+        "large_buy_count", "large_sell_count", "sum_quote_sq", "sign_autocorr_num",
+        "active_seconds", "interarrival_count", "interarrival_sum_ms",
+        "interarrival_sq_sum_ms", "tick_rv_sq", "signed_flow_cov",
+        "signed_flow_var", "amihud_sum", "amihud_count",
+    }
+    max_cols = {
+        "max_trade_quote", "max_buy_run", "max_sell_run",
+        "max_trades_1s", "max_buy_quote_1s", "max_sell_quote_1s", "high_price",
+    }
+    agg_spec: dict[str, str] = {}
+    for field in AGGTRADE_1M_SCHEMA:
+        c = field.name
+        if c == "open_time_ms":
+            continue
+        if c in sum_cols:
+            agg_spec[c] = "sum"
+        elif c in max_cols:
+            agg_spec[c] = "max"
+        elif c == "low_price":
+            agg_spec[c] = "min"
+        elif c in ("first_price", "high_before_low"):
+            agg_spec[c] = "first"
+        else:
+            agg_spec[c] = "last"
+
+    grouped = df.groupby("open_time_ms", sort=True, as_index=False).agg(agg_spec)
+    grouped["active_seconds"] = grouped["active_seconds"].clip(upper=60)
+    tot_base = grouped["buy_base"] + grouped["sell_base"]
+    tot_quote = grouped["buy_quote"] + grouped["sell_quote"]
+    grouped["vwap"] = np.where(tot_base > 0.0, tot_quote / tot_base, grouped["last_price"])
+    return pa.Table.from_pandas(grouped[AGGTRADE_1M_SCHEMA.names], schema=AGGTRADE_1M_SCHEMA, preserve_index=False)
+
+
 def _process_chunk_minutes(
+    agg_id: np.ndarray,
     ts: np.ndarray,
     px: np.ndarray,
     qty: np.ndarray,
@@ -336,7 +397,7 @@ def _process_chunk_minutes(
     is_buyer_maker: np.ndarray,
     out_cols: dict[str, list[Any]],
     flush_last: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Aggregate complete minutes in a chunk; optionally carry trailing minute."""
     if ts.size == 0:
         return None
@@ -344,6 +405,7 @@ def _process_chunk_minutes(
     mins = (ts // 60_000) * 60_000
     if ts.size > 1 and bool(np.any(mins[1:] < mins[:-1])):
         order = np.argsort(ts, kind="mergesort")
+        agg_id = agg_id[order]
         ts, px, qty = ts[order], px[order], qty[order]
         first_id, last_id = first_id[order], last_id[order]
         is_buyer_maker = is_buyer_maker[order]
@@ -358,6 +420,7 @@ def _process_chunk_minutes(
         s, e = int(starts[g]), int(ends[g])
         _aggregate_minute_slice(
             int(mins[s]),
+            agg_id[s:e],
             ts[s:e],
             px[s:e],
             qty[s:e],
@@ -371,6 +434,7 @@ def _process_chunk_minutes(
         return None
     s_last = int(starts[-1])
     return (
+        agg_id[s_last:].copy(),
         ts[s_last:].copy(),
         px[s_last:].copy(),
         qty[s_last:].copy(),
@@ -388,7 +452,7 @@ def aggregate_aggtrades_zip_to_1m(
     t0 = time.perf_counter()
     out_cols: dict[str, list[Any]] = {field.name: [] for field in AGGTRADE_1M_SCHEMA}
     raw_rows = 0
-    carry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    carry: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         csv_name = _first_csv_member(zf)
@@ -417,6 +481,7 @@ def aggregate_aggtrades_zip_to_1m(
                 if chunk.empty:
                     continue
                 raw_rows += len(chunk)
+                agg_id = chunk["agg_trade_id"].to_numpy(dtype=np.int64, copy=False)
                 ts = _normalize_ts_ms(chunk["transact_time"].to_numpy(dtype=np.int64, copy=False))
                 px = chunk["price"].to_numpy(dtype=np.float64, copy=False)
                 qty = chunk["quantity"].to_numpy(dtype=np.float64, copy=False)
@@ -435,15 +500,16 @@ def aggregate_aggtrades_zip_to_1m(
                     )
 
                 if carry is not None:
-                    ts = np.concatenate((carry[0], ts))
-                    px = np.concatenate((carry[1], px))
-                    qty = np.concatenate((carry[2], qty))
-                    first_id = np.concatenate((carry[3], first_id))
-                    last_id = np.concatenate((carry[4], last_id))
-                    ibm = np.concatenate((carry[5], ibm))
+                    agg_id = np.concatenate((carry[0], agg_id))
+                    ts = np.concatenate((carry[1], ts))
+                    px = np.concatenate((carry[2], px))
+                    qty = np.concatenate((carry[3], qty))
+                    first_id = np.concatenate((carry[4], first_id))
+                    last_id = np.concatenate((carry[5], last_id))
+                    ibm = np.concatenate((carry[6], ibm))
 
                 carry = _process_chunk_minutes(
-                    ts, px, qty, first_id, last_id, ibm, out_cols, flush_last=False
+                    agg_id, ts, px, qty, first_id, last_id, ibm, out_cols, flush_last=False
                 )
 
     if carry is not None:
@@ -452,6 +518,7 @@ def aggregate_aggtrades_zip_to_1m(
     table = pa.table(out_cols, schema=AGGTRADE_1M_SCHEMA)
     if table.num_rows > 1:
         table = table.sort_by([("open_time_ms", "ascending")])
+        table = _coalesce_duplicate_aggtrade_minutes(table)
 
     elapsed = time.perf_counter() - t0
     stats = {
