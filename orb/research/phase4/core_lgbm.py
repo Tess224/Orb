@@ -2,17 +2,14 @@
 
 Evaluates Core Model 2 against Step 8's strictly causal Volatility-Only Baseline
 under identical per-fold ``k_{H,fold}`` labels, purge/embargo folds, and frozen
-``phase4_v1.0_frozen`` acceptance gates:
+``phase4_v1.0_frozen`` acceptance gates (100% v1.0 settings preserved):
 - Track 1 (12 folds, 2022Q3 -> 2025Q2): Version A (43) vs Version B1 (142) vs Baseline (24).
 - Track 2 (8 folds, 2023Q3 -> 2025Q2, live book_depth only): Version A vs B1 vs B2 (168) vs Baseline.
 - Native float32 NaN handling, pre-binned ``lgb.Dataset`` reuse, purged inner grid
   tuning over ``LIGHTGBM_SPEC``, and 19 non-crossing quantiles on ``log1p(max_excursion_z)``.
-- Checkpoint-resumable per ``(track, version, horizon)`` with atomic writes.
-
-Run detached on Lightsail (V1 untouched; nice -n 10 preserves V1 CPU priority):
-    sudo docker run -d --rm --name orb-step9b \
-        -v "$(pwd)/orb:/app/orb:ro" -v "$(pwd)/data:/app/data" \
-        orb-predictor nice -n 10 python -m orb.research.phase4.core_lgbm
+- Per-fold atomic checkpointing + multi-session ``--checkpoint-in`` resume +
+  ``--prepared-bundle`` support for Kaggle sessions, single-fold validation, and
+  Phase 3 Lightsail parity checks.
 """
 
 from __future__ import annotations
@@ -21,6 +18,9 @@ import argparse
 import gc
 import json
 import os
+import resource
+import shutil
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,9 +30,9 @@ import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 
-from orb.core.config import get_settings
 from orb.research.phase4.causal_folds import compute_causal_fold_labels, purged_inner_val_split
 from orb.research.phase4.core_common import (
+    FEATURE_SET_MAP,
     Phase4ModelMatrix,
     assemble_horizon_summary,
     build_master_feature_matrix,
@@ -56,6 +56,7 @@ from orb.research.phase4.experiment_spec import (
     TRACK2_MIN_TRAIN_ISO,
 )
 from orb.research.phase4.historical_parsers import check_disk_headroom, write_parquet_atomic
+from orb.research.phase4.kaggle_bundle import compare_fold_against_reference, load_prepared_bundle
 
 _FIXED = LIGHTGBM_SPEC["fixed_params"]
 _GRID = LIGHTGBM_SPEC["search_grid"]
@@ -76,6 +77,11 @@ def build_frozen_lgbm_grid() -> tuple[dict[str, Any], ...]:
 
 
 FROZEN_LGBM_GRID: tuple[dict[str, Any], ...] = build_frozen_lgbm_grid()
+
+
+def _peak_rss_mb() -> float:
+    rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return round(rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0, 1)
 
 
 def _sanitize_infs_inplace(X: np.ndarray) -> np.ndarray:
@@ -114,15 +120,8 @@ def _dataset_params(num_threads: int) -> dict[str, Any]:
 
 
 def _tune_binary_event(
-    dtr_in: lgb.Dataset,
-    dva_in: lgb.Dataset,
-    X_iva: np.ndarray,
-    y_itr: np.ndarray,
-    y_iva: np.ndarray,
-    search_grid: tuple[dict[str, Any], ...],
-    n_max: int,
-    early_stop: int,
-    num_threads: int,
+    dtr_in: lgb.Dataset, dva_in: lgb.Dataset, X_iva: np.ndarray, y_itr: np.ndarray, y_iva: np.ndarray,
+    search_grid: tuple[dict[str, Any], ...], n_max: int, early_stop: int, num_threads: int,
 ) -> tuple[dict[str, Any], int, np.ndarray]:
     """Select best LightGBM config + early-stopped iteration strictly on purged inner val."""
     y_tr_f, y_va_f = y_itr.astype(np.float32), y_iva.astype(np.float32)
@@ -299,6 +298,74 @@ def _fit_predict_cond_direction(
     return np.clip(np.asarray(b_full.predict(X_te), dtype=np.float64), 0.0, 1.0)
 
 
+def _write_json_atomic(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _resolve_cache_dir(root: Path) -> Path:
+    sub = root / "research" / "phase4" / "models" / "lgbm_cache"
+    if sub.exists():
+        return sub
+    alt = root / "lgbm_cache"
+    return alt if alt.exists() else root
+
+
+def _save_fold_checkpoint(
+    fold_dir: Path,
+    f_i: int,
+    fold_id: str,
+    spec_sha256: str,
+    fold_report: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+) -> None:
+    """Persist one completed fold atomically so any future Kaggle session can resume cleanly."""
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"fold_{f_i:02d}_{fold_id}"
+    npz_p = fold_dir / f"{stem}.npz"
+    tmp_npz = fold_dir / f"{stem}.tmp"
+    with tmp_npz.open("wb") as fh:
+        np.savez_compressed(fh, **arrays)
+    tmp_npz.replace(npz_p)
+    _write_json_atomic(
+        {"spec_sha256": spec_sha256, "fold_index": f_i, "fold_id": fold_id, "fold_report": fold_report},
+        fold_dir / f"{stem}.json",
+    )
+
+
+def _load_fold_checkpoint(
+    search_dirs: tuple[Path, ...],
+    out_fold_dir: Path | None,
+    f_i: int,
+    fold_id: str,
+    spec_sha256: str,
+    expected_n_test: int,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]] | None:
+    """Load a verified fold checkpoint from output or read-only prior session dirs."""
+    stem = f"fold_{f_i:02d}_{fold_id}"
+    for d in search_dirs:
+        jp, npzp = d / f"{stem}.json", d / f"{stem}.npz"
+        if not (jp.exists() and npzp.exists()):
+            continue
+        meta = json.loads(jp.read_text(encoding="utf-8"))
+        if meta.get("spec_sha256") != spec_sha256:
+            continue
+        rep = meta.get("fold_report", {})
+        if int(rep.get("n_test", -1)) != int(expected_n_test):
+            continue
+        with np.load(npzp) as z:
+            arrays = {k: z[k].copy() for k in z.files}
+        # Mirror read-only input fold into current out_fold_dir so next session stays self-contained
+        if out_fold_dir is not None and d.resolve() != out_fold_dir.resolve():
+            out_fold_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(npzp, out_fold_dir / npzp.name)
+            shutil.copy2(jp, out_fold_dir / jp.name)
+        return rep, arrays
+    return None
+
+
 def run_lgbm_track_version_horizon(
     matrix: Phase4ModelMatrix,
     lbl_cols: dict[str, np.ndarray],
@@ -314,12 +381,18 @@ def run_lgbm_track_version_horizon(
     n_estimators_max: int = int(_FIXED["n_estimators_max"]),
     early_stopping_rounds: int = int(_FIXED["early_stopping_rounds"]),
     num_threads: int = 2,
+    fold_out_dir: Path | None = None,
+    fold_search_dirs: tuple[Path, ...] = (),
+    spec_sha256: str = "",
+    resume_folds: bool = True,
+    fold_indices: set[int] | None = None,
     verbose: bool = True,
 ) -> tuple[dict[str, Any], pa.Table]:
-    """Run Core Model 2 (LightGBM) across all folds for one ``(track, version, horizon)``."""
+    """Run Core Model 2 (LightGBM) across folds with atomic per-fold checkpointing."""
     t0 = time.perf_counter()
     folds = build_walk_forward_folds(horizon_min=horizon_min, folds_spec=folds_spec)
     ds_params = _dataset_params(num_threads)
+    search_chain = tuple(dict.fromkeys(([fold_out_dir] if fold_out_dir is not None else []) + list(fold_search_dirs)))
 
     oof_ts, oof_fold = [], []
     oof_ev_k, oof_ev_3, oof_cls_k, oof_hu_k, oof_hd_k, oof_fh_k, oof_tf_k, oof_exc = [], [], [], [], [], [], [], []
@@ -332,95 +405,122 @@ def run_lgbm_track_version_horizon(
     feat_names_final: tuple[str, ...] = ()
 
     for f_i, fold in enumerate(folds, 1):
+        if fold_indices is not None and f_i not in fold_indices:
+            continue
         ft0 = time.perf_counter()
         cfd = compute_causal_fold_labels(
             matrix.mark_grid, lbl_cols, fold, horizon_min, min_train_ms=min_train_ms, row_mask=row_mask
         )
         if cfd is None:
             continue
-
-        X_tr, X_te, feat_names = matrix.extract_fold_matrices(cfd, lbl_to_master, feature_set, dtype=np.float32)
-        _sanitize_infs_inplace(X_tr)
-        _sanitize_infs_inplace(X_te)
-        feat_names_final = feat_names
         tr, te = cfd.train_labels, cfd.test_labels
+        feat_names_final = FEATURE_SET_MAP[feature_set]
 
-        in_tr_m, in_va_m = purged_inner_val_split(tr["open_time_ms"], horizon_min=horizon_min)
-        use_inner = int(np.count_nonzero(in_tr_m)) >= 100 and int(np.count_nonzero(in_va_m)) >= 50
-
-        if use_inner:
-            X_itr, X_iva = X_tr[in_tr_m], X_tr[in_va_m]
-            dtr_in = lgb.Dataset(X_itr, label=tr["event_any_k"][in_tr_m].astype(np.float32), params=ds_params, free_raw_data=False).construct()
-            dva_in = lgb.Dataset(X_iva, label=tr["event_any_k"][in_va_m].astype(np.float32), reference=dtr_in, params=ds_params, free_raw_data=False).construct()
-
-            best_cfg, iter_ev, p_iva_k = _tune_binary_event(
-                dtr_in, dva_in, X_iva, tr["event_any_k"][in_tr_m], tr["event_any_k"][in_va_m],
-                search_grid, n_estimators_max, early_stopping_rounds, num_threads,
-            )
-            iter_3 = _find_binary_best_iter(
-                dtr_in, dva_in, tr["event_any_3pct"][in_tr_m], tr["event_any_3pct"][in_va_m],
-                best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
-            )
-            iter_mc = _find_multiclass_best_iter(
-                dtr_in, dva_in, tr["event_class_k"][in_tr_m], tr["event_class_k"][in_va_m],
-                best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
-            )
-            iter_hu = _find_binary_best_iter(
-                dtr_in, dva_in, tr["hit_up_k"][in_tr_m], tr["hit_up_k"][in_va_m],
-                best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
-            )
-            iter_hd = _find_binary_best_iter(
-                dtr_in, dva_in, tr["hit_down_k"][in_tr_m], tr["hit_down_k"][in_va_m],
-                best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
-            )
-            q_anchor_iters = _find_quantile_anchor_iters(
-                dtr_in, dva_in,
-                np.log1p(np.maximum(tr["max_excursion_z"][in_tr_m], 0.0)),
-                np.log1p(np.maximum(tr["max_excursion_z"][in_va_m], 0.0)),
-                best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
-            )
-            th_top5_val = float(np.quantile(p_iva_k, 0.95))
-            del dtr_in, dva_in, X_itr, X_iva
-        else:
-            best_cfg = dict(search_grid[0])
-            iter_ev = iter_3 = iter_mc = iter_hu = iter_hd = 80
-            q_anchor_iters = {tau: 80 for tau in QUANTILE_ANCHORS}
-            th_top5_val = float("nan")
-
-        dtr_full = lgb.Dataset(X_tr, label=tr["event_any_k"].astype(np.float32), params=ds_params, free_raw_data=False).construct()
-        p_te_k, gain_ev = _fit_predict_binary_full(dtr_full, tr["event_any_k"], X_te, best_cfg, iter_ev, num_threads, return_gain=True)
-        p_te_3, _ = _fit_predict_binary_full(dtr_full, tr["event_any_3pct"], X_te, best_cfg, iter_3, num_threads)
-        p_cls_te = _fit_predict_multiclass_full(dtr_full, tr["event_class_k"], X_te, best_cfg, iter_mc, num_threads, n_classes=4)
-        p_hu_te, _ = _fit_predict_binary_full(dtr_full, tr["hit_up_k"], X_te, best_cfg, iter_hu, num_threads)
-        p_hd_te, _ = _fit_predict_binary_full(dtr_full, tr["hit_down_k"], X_te, best_cfg, iter_hd, num_threads)
-        q_te = _fit_predict_19_quantiles_full(dtr_full, tr["max_excursion_z"], X_te, best_cfg, q_anchor_iters, num_threads)
-        del dtr_full
-
-        p_uf_te = _fit_predict_cond_direction(
-            X_tr, tr["first_hit_k"], in_tr_m, in_va_m, X_te, n_estimators_max, early_stopping_rounds, num_threads
-        )
-        del X_tr, X_te
-
-        if gain_ev is not None:
-            tot_g = float(np.sum(gain_ev))
-            norm_g = (gain_ev / tot_g) if tot_g > 0.0 else gain_ev
-            gain_accum = norm_g.copy() if gain_accum is None else (gain_accum + norm_g)
-            gain_folds += 1
-
-        tr_prev = float(np.mean(tr["event_any_k"]))
-        oof_th2x.append(np.full(cfd.test_idx.size, 2.0 * tr_prev, dtype=np.float64))
-        oof_th5.append(np.full(cfd.test_idx.size, th_top5_val if np.isfinite(th_top5_val) else 3.0 * tr_prev, dtype=np.float64))
-
-        f_crps = crps_from_quantiles(te["max_excursion_z"], q_te)
-        te_dir_m = (te["first_hit_k"] == 1) | (te["first_hit_k"] == -1)
-        f_fp_dir_brier = (
-            round(brier_score((te["first_hit_k"][te_dir_m] == 1).astype(np.float64), p_uf_te[te_dir_m]), 6)
-            if int(np.count_nonzero(te_dir_m)) >= 10
+        loaded = (
+            _load_fold_checkpoint(search_chain, fold_out_dir, f_i, fold.fold_id, spec_sha256, cfd.test_idx.size)
+            if (resume_folds and search_chain and spec_sha256)
             else None
         )
 
-        fold_reports.append(
-            {
+        if loaded is not None:
+            f_rep, arr = loaded
+            p_te_k, p_te_3, p_cls_te = arr["p_te_k"], arr["p_te_3"], arr["p_cls_te"]
+            p_hu_te, p_hd_te, p_uf_te, q_te = arr["p_hu_te"], arr["p_hd_te"], arr["p_uf_te"], arr["q_te"]
+            th_2x_arr, th_5_arr = arr["th_2x"], arr["th_5"]
+            norm_g = arr["gain_norm"] if arr["gain_norm"].size == len(feat_names_final) else None
+            if norm_g is not None:
+                gain_accum = norm_g.copy() if gain_accum is None else (gain_accum + norm_g)
+                gain_folds += 1
+            fold_reports.append(f_rep)
+            if verbose:
+                print(
+                    f"  [lgbm {track_label} {feature_set} {horizon_name}] fold {f_i}/{len(folds)} RESUMED "
+                    f"Br={f_rep['brier']:.5f} LL={f_rep['log_loss']:.5f} CRPS={f_rep['crps_z']:.5f}",
+                    flush=True,
+                )
+        else:
+            X_tr, X_te, feat_names_final = matrix.extract_fold_matrices(cfd, lbl_to_master, feature_set, dtype=np.float32)
+            _sanitize_infs_inplace(X_tr)
+            _sanitize_infs_inplace(X_te)
+
+            in_tr_m, in_va_m = purged_inner_val_split(tr["open_time_ms"], horizon_min=horizon_min)
+            use_inner = int(np.count_nonzero(in_tr_m)) >= 100 and int(np.count_nonzero(in_va_m)) >= 50
+
+            if use_inner:
+                X_itr, X_iva = X_tr[in_tr_m], X_tr[in_va_m]
+                dtr_in = lgb.Dataset(X_itr, label=tr["event_any_k"][in_tr_m].astype(np.float32), params=ds_params, free_raw_data=False).construct()
+                dva_in = lgb.Dataset(X_iva, label=tr["event_any_k"][in_va_m].astype(np.float32), reference=dtr_in, params=ds_params, free_raw_data=False).construct()
+
+                best_cfg, iter_ev, p_iva_k = _tune_binary_event(
+                    dtr_in, dva_in, X_iva, tr["event_any_k"][in_tr_m], tr["event_any_k"][in_va_m],
+                    search_grid, n_estimators_max, early_stopping_rounds, num_threads,
+                )
+                iter_3 = _find_binary_best_iter(
+                    dtr_in, dva_in, tr["event_any_3pct"][in_tr_m], tr["event_any_3pct"][in_va_m],
+                    best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
+                )
+                iter_mc = _find_multiclass_best_iter(
+                    dtr_in, dva_in, tr["event_class_k"][in_tr_m], tr["event_class_k"][in_va_m],
+                    best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
+                )
+                iter_hu = _find_binary_best_iter(
+                    dtr_in, dva_in, tr["hit_up_k"][in_tr_m], tr["hit_up_k"][in_va_m],
+                    best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
+                )
+                iter_hd = _find_binary_best_iter(
+                    dtr_in, dva_in, tr["hit_down_k"][in_tr_m], tr["hit_down_k"][in_va_m],
+                    best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
+                )
+                q_anchor_iters = _find_quantile_anchor_iters(
+                    dtr_in, dva_in,
+                    np.log1p(np.maximum(tr["max_excursion_z"][in_tr_m], 0.0)),
+                    np.log1p(np.maximum(tr["max_excursion_z"][in_va_m], 0.0)),
+                    best_cfg, n_estimators_max, early_stopping_rounds, num_threads, iter_ev,
+                )
+                th_top5_val = float(np.quantile(p_iva_k, 0.95))
+                del dtr_in, dva_in, X_itr, X_iva
+            else:
+                best_cfg = dict(search_grid[0])
+                iter_ev = iter_3 = iter_mc = iter_hu = iter_hd = 80
+                q_anchor_iters = {tau: 80 for tau in QUANTILE_ANCHORS}
+                th_top5_val = float("nan")
+
+            dtr_full = lgb.Dataset(X_tr, label=tr["event_any_k"].astype(np.float32), params=ds_params, free_raw_data=False).construct()
+            p_te_k, gain_ev = _fit_predict_binary_full(dtr_full, tr["event_any_k"], X_te, best_cfg, iter_ev, num_threads, return_gain=True)
+            p_te_3, _ = _fit_predict_binary_full(dtr_full, tr["event_any_3pct"], X_te, best_cfg, iter_3, num_threads)
+            p_cls_te = _fit_predict_multiclass_full(dtr_full, tr["event_class_k"], X_te, best_cfg, iter_mc, num_threads, n_classes=4)
+            p_hu_te, _ = _fit_predict_binary_full(dtr_full, tr["hit_up_k"], X_te, best_cfg, iter_hu, num_threads)
+            p_hd_te, _ = _fit_predict_binary_full(dtr_full, tr["hit_down_k"], X_te, best_cfg, iter_hd, num_threads)
+            q_te = _fit_predict_19_quantiles_full(dtr_full, tr["max_excursion_z"], X_te, best_cfg, q_anchor_iters, num_threads)
+            del dtr_full
+
+            p_uf_te = _fit_predict_cond_direction(
+                X_tr, tr["first_hit_k"], in_tr_m, in_va_m, X_te, n_estimators_max, early_stopping_rounds, num_threads
+            )
+            del X_tr, X_te
+
+            norm_g = np.array([], dtype=np.float64)
+            if gain_ev is not None:
+                tot_g = float(np.sum(gain_ev))
+                norm_g = (gain_ev / tot_g) if tot_g > 0.0 else gain_ev
+                gain_accum = norm_g.copy() if gain_accum is None else (gain_accum + norm_g)
+                gain_folds += 1
+
+            tr_prev = float(np.mean(tr["event_any_k"]))
+            th_2x_arr = np.full(cfd.test_idx.size, 2.0 * tr_prev, dtype=np.float64)
+            th_5_arr = np.full(cfd.test_idx.size, th_top5_val if np.isfinite(th_top5_val) else 3.0 * tr_prev, dtype=np.float64)
+
+            f_crps = crps_from_quantiles(te["max_excursion_z"], q_te)
+            te_dir_m = (te["first_hit_k"] == 1) | (te["first_hit_k"] == -1)
+            f_fp_dir_brier = (
+                round(brier_score((te["first_hit_k"][te_dir_m] == 1).astype(np.float64), p_uf_te[te_dir_m]), 6)
+                if int(np.count_nonzero(te_dir_m)) >= 10
+                else None
+            )
+            f_elapsed = round(time.perf_counter() - ft0, 2)
+            rss_mb = _peak_rss_mb()
+
+            f_rep = {
                 "fold_id": fold.fold_id,
                 "k_fold": cfd.k_fold,
                 "best_cfg": best_cfg,
@@ -436,8 +536,39 @@ def run_lgbm_track_version_horizon(
                 "fp_down_touch_brier": round(brier_score(te["hit_down_k"], p_hd_te), 6),
                 "fp_up_before_down_brier": f_fp_dir_brier,
                 "crps_z": round(f_crps, 6),
+                "elapsed_sec": f_elapsed,
+                "peak_rss_mb": rss_mb,
             }
-        )
+            fold_reports.append(f_rep)
+
+            if fold_out_dir is not None and spec_sha256:
+                _save_fold_checkpoint(
+                    fold_out_dir,
+                    f_i,
+                    fold.fold_id,
+                    spec_sha256,
+                    f_rep,
+                    {
+                        "p_te_k": p_te_k,
+                        "p_te_3": p_te_3,
+                        "p_cls_te": p_cls_te,
+                        "p_hu_te": p_hu_te,
+                        "p_hd_te": p_hd_te,
+                        "p_uf_te": p_uf_te,
+                        "q_te": q_te,
+                        "th_2x": th_2x_arr,
+                        "th_5": th_5_arr,
+                        "gain_norm": norm_g,
+                    },
+                )
+            if verbose:
+                print(
+                    f"  [lgbm {track_label} {feature_set} {horizon_name}] fold {f_i}/{len(folds)} "
+                    f"d={best_cfg['max_depth']}/l={best_cfg['num_leaves']}/m={best_cfg['min_child_samples']}/r={best_cfg['reg_lambda']:.0f} "
+                    f"it={iter_ev}/{q_anchor_iters[0.50]} Br={f_rep['brier']:.5f} "
+                    f"LL={f_rep['log_loss']:.5f} CRPS={f_crps:.5f} ({f_elapsed:.1f}s, RSS={rss_mb:.0f}MB)",
+                    flush=True,
+                )
 
         oof_ts.append(te["open_time_ms"])
         oof_fold.append(np.full(cfd.test_idx.size, fold.fold_id, dtype=object))
@@ -458,15 +589,8 @@ def run_lgbm_track_version_horizon(
         oof_phd.append(p_hd_te)
         oof_puf.append(p_uf_te)
         oof_q.append(q_te)
-
-        if verbose:
-            print(
-                f"  [lgbm {track_label} {feature_set} {horizon_name}] fold {f_i}/{len(folds)} "
-                f"d={best_cfg['max_depth']}/l={best_cfg['num_leaves']}/m={best_cfg['min_child_samples']}/r={best_cfg['reg_lambda']:.0f} "
-                f"it={iter_ev}/{q_anchor_iters[0.50]} Br={fold_reports[-1]['brier']:.5f} "
-                f"LL={fold_reports[-1]['log_loss']:.5f} CRPS={f_crps:.5f} ({time.perf_counter() - ft0:.1f}s)",
-                flush=True,
-            )
+        oof_th2x.append(th_2x_arr)
+        oof_th5.append(th_5_arr)
 
     if not oof_ts:
         raise ValueError(f"No valid folds produced for lgbm {track_label} {feature_set} {horizon_name}")
@@ -482,6 +606,11 @@ def run_lgbm_track_version_horizon(
             {"feature": feat_names_final[int(j)], "gain_share_pct": round(100.0 * float(avg_g[int(j)]), 3)}
             for j in np.argsort(avg_g)[::-1][:15]
         ]
+
+    extra_meta: dict[str, Any] = {"top15_event_gain_features": top_feats}
+    if fold_indices is not None:
+        extra_meta["partial_folds_only"] = True
+        extra_meta["requested_fold_indices"] = sorted(fold_indices)
 
     summary = assemble_horizon_summary(
         model_name="core_2_lightgbm",
@@ -510,7 +639,7 @@ def run_lgbm_track_version_horizon(
         p_uf=p_uf,
         exc_z=np.concatenate(oof_exc),
         q_preds=q_all,
-        extra_meta={"top15_event_gain_features": top_feats},
+        extra_meta=extra_meta,
     )
 
     cols: dict[str, Any] = {
@@ -531,13 +660,6 @@ def run_lgbm_track_version_horizon(
     return summary, pa.table(cols)
 
 
-def _write_json_atomic(payload: dict[str, Any], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
 def run_all_core_lgbm(
     data_dir: Path,
     symbol: str = "SOL",
@@ -555,52 +677,100 @@ def run_all_core_lgbm(
     num_threads: int | None = None,
     resume: bool = True,
     min_free_gb: float = 20.0,
+    prepared_bundle_dir: Path | None = None,
+    out_dir: Path | None = None,
+    checkpoint_in_dirs: tuple[Path, ...] = (),
+    tracks: tuple[str, ...] = ("track1", "track2"),
+    versions: tuple[str, ...] | None = None,
+    fold_indices: set[int] | None = None,
+    verify_hashes: bool = False,
+    compare_ref_path: Path | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Run Core Model 2 (LightGBM) across Track 1 (A, B1) and Track 2 (A, B1, B2)."""
     t0 = time.perf_counter()
-    check_disk_headroom(data_dir, min_free_gb=min_free_gb)
-    spec, base_sb = verify_and_load_baseline(data_dir)
+    target_dir = out_dir or data_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    check_disk_headroom(target_dir, min_free_gb=min_free_gb)
     n_thr = int(num_threads) if num_threads is not None else max(1, min(os.cpu_count() or 2, 4))
 
-    mod_dir = data_dir / "research" / "phase4" / "models"
+    if prepared_bundle_dir is not None:
+        matrix, labels_by_h, spec, base_sb, _ = load_prepared_bundle(
+            prepared_bundle_dir, symbol=symbol, horizons=horizons, verify_hashes=verify_hashes, verbose=verbose
+        )
+    else:
+        spec, base_sb = verify_and_load_baseline(data_dir)
+        matrix, labels_by_h = build_master_feature_matrix(
+            data_dir=data_dir, symbol=symbol, horizons=horizons,
+            start_ms=start_ms, end_ms=end_ms, start_ym=start_ym, end_ym=end_ym, verbose=verbose,
+        )
+
+    mod_dir = target_dir / "research" / "phase4" / "models"
     oof_dir, cache_dir = mod_dir / "oof", mod_dir / "lgbm_cache"
     oof_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-
-    matrix, labels_by_h = build_master_feature_matrix(
-        data_dir=data_dir, symbol=symbol, horizons=horizons,
-        start_ms=start_ms, end_ms=end_ms, start_ym=start_ym, end_ym=end_ym, verbose=verbose,
-    )
+    extra_cache_dirs = tuple(_resolve_cache_dir(p) for p in checkpoint_in_dirs)
     t2_min_ms = _iso_date_to_ms(track2_min_train_iso)
 
     t1_res: dict[str, dict[str, Any]] = {"version_a": {}, "version_b1": {}}
     t2_res: dict[str, dict[str, Any]] = {"version_a": {}, "version_b1": {}, "version_b2": {}}
     oof_bytes = 0
+    parity_reports: list[dict[str, Any]] = []
+    partial_mode = fold_indices is not None
 
     def _run_or_load(
         tag: str, t_lbl: str, fset: str, h_name: str, h_min: int, lbl_cols: dict[str, np.ndarray],
         l2m: np.ndarray, f_spec: tuple[tuple[str, str, str], ...], min_tr: int | None, r_mask: np.ndarray | None,
     ) -> tuple[dict[str, Any], int]:
-        oof_p = oof_dir / f"lgbm_{tag}_{fset}_{h_name}.parquet"
-        sum_p = cache_dir / f"lgbm_{tag}_{fset}_{h_name}.json"
-        if resume and oof_p.exists() and sum_p.exists():
-            cached = json.loads(sum_p.read_text(encoding="utf-8"))
-            if cached.get("spec_sha256") == spec["spec_sha256"]:
-                if verbose:
-                    print(f"[Step 9B] Resumed cached {t_lbl} LightGBM {fset} ({h_name})", flush=True)
-                return cached["summary"], int(oof_p.stat().st_size)
+        key = f"lgbm_{tag}_{fset}_{h_name}"
+        oof_p = oof_dir / f"{key}.parquet"
+        sum_p = cache_dir / f"{key}.json"
 
+        # Fast-path: complete (track, version, horizon) summary already exists in output or checkpoint_in
+        if resume and not partial_mode:
+            for c_dir in (cache_dir, *extra_cache_dirs):
+                c_sum = c_dir / f"{key}.json"
+                c_oof = c_dir.parent / "oof" / f"{key}.parquet"
+                if c_sum.exists() and c_oof.exists():
+                    cached = json.loads(c_sum.read_text(encoding="utf-8"))
+                    if cached.get("spec_sha256") == spec["spec_sha256"]:
+                        if c_dir.resolve() != cache_dir.resolve():
+                            shutil.copy2(c_sum, sum_p)
+                            shutil.copy2(c_oof, oof_p)
+                        if verbose:
+                            print(f"[Step 9B] Resumed complete {t_lbl} LightGBM {fset} ({h_name})", flush=True)
+                        return cached["summary"], int(oof_p.stat().st_size)
+
+        fold_out = cache_dir / "folds" / key
+        fold_search = tuple(c / "folds" / key for c in extra_cache_dirs)
         if verbose:
-            print(f"[Step 9B] Running {t_lbl} LightGBM {fset} ({h_name}, threads={n_thr})...", flush=True)
+            f_tag = f" folds={sorted(fold_indices)}" if partial_mode else ""
+            print(f"[Step 9B] Running {t_lbl} LightGBM {fset} ({h_name}, threads={n_thr}{f_tag})...", flush=True)
         summary, oof_tbl = run_lgbm_track_version_horizon(
             matrix, lbl_cols, l2m, h_name, h_min, fset, f_spec, min_train_ms=min_tr, row_mask=r_mask,
             track_label=t_lbl, search_grid=search_grid, n_estimators_max=n_estimators_max,
-            early_stopping_rounds=early_stopping_rounds, num_threads=n_thr, verbose=verbose,
+            early_stopping_rounds=early_stopping_rounds, num_threads=n_thr,
+            fold_out_dir=fold_out, fold_search_dirs=fold_search, spec_sha256=spec["spec_sha256"],
+            resume_folds=resume, fold_indices=fold_indices, verbose=verbose,
         )
+        if compare_ref_path is not None and compare_ref_path.exists():
+            for fr in summary["folds"]:
+                pr = compare_fold_against_reference(fr, compare_ref_path)
+                parity_reports.append(pr)
+                if verbose:
+                    print(
+                        f"  [Phase 3 Parity {pr['fold_id']}] cfg_match={pr['cfg_match']} "
+                        f"max_abs_diff={pr['max_metric_abs_diff']:.6f} -> [{'PASS' if pr['parity_pass'] else 'DRIFT'}]",
+                        flush=True,
+                    )
+        if partial_mode:
+            return summary, 0
         nb = write_parquet_atomic(oof_tbl, oof_p)
         _write_json_atomic({"spec_sha256": spec["spec_sha256"], "summary": summary}, sum_p)
         return summary, nb
+
+    t1_vers = tuple(v for v in ("version_a", "version_b1") if versions is None or v in versions)
+    t2_vers = tuple(v for v in ("version_a", "version_b1", "version_b2") if versions is None or v in versions)
 
     for h_name in horizons:
         if h_name not in labels_by_h:
@@ -609,53 +779,45 @@ def run_all_core_lgbm(
         l2m = matrix.align_to_timestamps(lbl_cols["open_time_ms"])
         live_h = matrix.track2_live_mask[l2m]
 
-        for fset in ("version_a", "version_b1"):
-            s1, nb = _run_or_load("t1", "track1", fset, h_name, h_min, lbl_cols, l2m, track1_folds, None, None)
-            oof_bytes += nb
-            t1_res[fset][h_name] = s1
+        if "track1" in tracks:
+            for fset in t1_vers:
+                s1, nb = _run_or_load("t1", "track1", fset, h_name, h_min, lbl_cols, l2m, track1_folds, None, None)
+                oof_bytes += nb
+                t1_res[fset][h_name] = s1
 
-        if int(np.count_nonzero(live_h)) >= 200:
-            for fset in ("version_a", "version_b1", "version_b2"):
+        if "track2" in tracks and int(np.count_nonzero(live_h)) >= 200:
+            for fset in t2_vers:
                 try:
                     s2, nb = _run_or_load("t2", "track2", fset, h_name, h_min, lbl_cols, l2m, track2_folds, t2_min_ms, live_h)
                     oof_bytes += nb
                     t2_res[fset][h_name] = s2
                 except ValueError:
                     pass
-
-        if verbose:
-            h_t1_g = compute_track_pairwise_gates(t1_res, base_sb.get("track1_trade_flow_12fold", {}), "track1", (h_name,))
-            h_t2_g = compute_track_pairwise_gates(t2_res, base_sb.get("track2_live_depth_8fold", {}), "track2", (h_name,))
-            b1g = h_t1_g.get(h_name, {}).get("B1_vs_Baseline", {})
-            b2g = h_t2_g.get(h_name, {}).get("B2_vs_B1", {})
-            if b1g:
-                ep, cr = b1g["event_prob"], b1g["magnitude_crps"]
-                print(
-                    f"[Step 9B {h_name} DONE] T1 B1_vs_Base: dBr={100*(ep['brier_rel_improvement'] or 0):+.2f}% "
-                    f"dLL={100*(ep['log_loss_rel_improvement'] or 0):+.2f}% dCRPS={100*(cr['rel_improvement'] or 0):+.2f}% "
-                    f"| T2 B2_vs_B1 dBr={100*((b2g.get('event_prob', {}).get('brier_rel_improvement')) or 0):+.2f}%",
-                    flush=True,
-                )
         gc.collect()
 
-    t1_gates = compute_track_pairwise_gates(t1_res, base_sb.get("track1_trade_flow_12fold", {}), "track1", horizons)
-    t2_gates = compute_track_pairwise_gates(t2_res, base_sb.get("track2_live_depth_8fold", {}), "track2", horizons)
+    t1_gates = {} if partial_mode else compute_track_pairwise_gates(t1_res, base_sb.get("track1_trade_flow_12fold", {}), "track1", horizons)
+    t2_gates = {} if partial_mode else compute_track_pairwise_gates(t2_res, base_sb.get("track2_live_depth_8fold", {}), "track2", horizons)
 
-    scoreboard = {
+    scoreboard: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model": "core_2_lightgbm",
         "spec_version": spec["spec_version"],
         "spec_sha256": spec["spec_sha256"],
         "symbol": symbol,
+        "partial_folds_only": partial_mode,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "peak_rss_mb": _peak_rss_mb(),
         "oof_parquet_total_mb": round(oof_bytes / (1024.0**2), 2),
-        "disk_free_gb": check_disk_headroom(data_dir, min_free_gb=min_free_gb),
+        "disk_free_gb": check_disk_headroom(target_dir, min_free_gb=min_free_gb),
         "track1_results": t1_res,
         "track1_pairwise_gates": t1_gates,
         "track2_results": t2_res,
         "track2_pairwise_gates": t2_gates,
     }
-    _write_json_atomic(scoreboard, mod_dir / "core_lgbm_scoreboard.json")
+    if parity_reports:
+        scoreboard["phase3_parity_checks"] = parity_reports
+    if not partial_mode:
+        _write_json_atomic(scoreboard, mod_dir / "core_lgbm_scoreboard.json")
     return scoreboard
 
 
@@ -665,7 +827,7 @@ def format_lgbm_scoreboard(sb: dict[str, Any]) -> str:
         "=" * 116,
         "PHASE 4 STEP 9B — CORE MODEL 2: REGULARIZED LIGHTGBM (EVENTS, DIRECTION, BARRIERS & 19-QUANTILE CRPS)",
         f"Spec: {sb['spec_version']} ({sb['spec_sha256'][:12]}) | Built in {sb['elapsed_sec']:.1f}s | "
-        f"OOF Disk: {sb['oof_parquet_total_mb']:.1f} MB | Free: {sb['disk_free_gb']:.1f} GB",
+        f"Peak RSS: {sb.get('peak_rss_mb', 0):.0f} MB | OOF Disk: {sb['oof_parquet_total_mb']:.1f} MB | Free: {sb['disk_free_gb']:.1f} GB",
         "=" * 116,
     ]
     for title, res_k, gate_k, versions in (
@@ -694,20 +856,31 @@ def format_lgbm_scoreboard(sb: dict[str, Any]) -> str:
                     f"{o['multiclass_log_loss']:7.5f} | {crps_s} | {o['fp_up_touch_brier']:7.5f} | "
                     f"{o['fp_down_touch_brier']:7.5f} | {dir_s} | {ws}"
                 )
-        lines.append("  -- Explicit Pairwise A/B Gates (Ev: >=+5% Br, >=+3% LL, >=70% folds, Calib | Mag: >=+3% CRPS, >=70% folds) --")
-        for h_name in ("5m", "15m", "1h", "4h"):
-            for cid, g in gates.get(h_name, {}).items():
-                ep, cr = g["event_prob"], g["magnitude_crps"]
-                br, ll = 100.0 * (ep["brier_rel_improvement"] or 0.0), 100.0 * (ep["log_loss_rel_improvement"] or 0.0)
-                cr_r = 100.0 * (cr["rel_improvement"] or 0.0)
-                fp_d = 100.0 * (g["first_passage"]["up_before_down_brier_rel"] or 0.0)
-                lines.append(
-                    f"    {h_name:<3} {cid:<15} | dBr={br:+6.2f}% ({ep['brier_fold_wins']}) | "
-                    f"dLL={ll:+6.2f}% ({ep['log_loss_fold_wins']}) | Cal={'OK' if ep['calibration_pass'] else 'NO'} [{'PASS' if ep['pass'] else 'FAIL'}] | "
-                    f"dCRPS={cr_r:+6.2f}% ({cr['fold_wins']}) [{'PASS' if cr['pass'] else 'FAIL'}] | FPdir={fp_d:+5.2f}%"
-                )
+        if gates:
+            lines.append("  -- Explicit Pairwise A/B Gates (Ev: >=+5% Br, >=+3% LL, >=70% folds, Calib | Mag: >=+3% CRPS, >=70% folds) --")
+            for h_name in ("5m", "15m", "1h", "4h"):
+                for cid, g in gates.get(h_name, {}).items():
+                    ep, cr = g["event_prob"], g["magnitude_crps"]
+                    br, ll = 100.0 * (ep["brier_rel_improvement"] or 0.0), 100.0 * (ep["log_loss_rel_improvement"] or 0.0)
+                    cr_r = 100.0 * (cr["rel_improvement"] or 0.0)
+                    fp_d = 100.0 * (g["first_passage"]["up_before_down_brier_rel"] or 0.0)
+                    lines.append(
+                        f"    {h_name:<3} {cid:<15} | dBr={br:+6.2f}% ({ep['brier_fold_wins']}) | "
+                        f"dLL={ll:+6.2f}% ({ep['log_loss_fold_wins']}) | Cal={'OK' if ep['calibration_pass'] else 'NO'} [{'PASS' if ep['pass'] else 'FAIL'}] | "
+                        f"dCRPS={cr_r:+6.2f}% ({cr['fold_wins']}) [{'PASS' if cr['pass'] else 'FAIL'}] | FPdir={fp_d:+5.2f}%"
+                    )
 
-    lines.append("\n3. TOP EVENT-DETECTION FEATURES BY MEAN FOLD GAIN SHARE")
+    if sb.get("phase3_parity_checks"):
+        lines.append("\n3. PHASE 3 ENVIRONMENT PARITY VS LIGHTSAIL REFERENCE")
+        for pr in sb["phase3_parity_checks"]:
+            lines.append(
+                f"  {pr['fold_id']} | cfg_match={pr['cfg_match']} | max_abs_diff={pr['max_metric_abs_diff']:.6f} "
+                f"| iters K={pr['kaggle_iters']} vs L={pr['lightsail_iters']} | [{'PASS' if pr['parity_pass'] else 'DRIFT'}]"
+            )
+            for mk, mv in pr["metrics"].items():
+                lines.append(f"    {mk:<24}: Kaggle={mv['kaggle']:.6f} | Lightsail={mv['lightsail']:.6f} | diff={mv['abs_diff']:.6f}")
+
+    lines.append("\n4. TOP EVENT-DETECTION FEATURES BY MEAN FOLD GAIN SHARE")
     for res_k, ver, tag in (("track1_results", "version_b1", "T1 B1"), ("track2_results", "version_b2", "T2 B2")):
         for h_name in ("5m", "15m", "1h", "4h"):
             d = sb.get(res_k, {}).get(ver, {}).get(h_name)
@@ -719,27 +892,55 @@ def format_lgbm_scoreboard(sb: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    settings = get_settings()
     parser = argparse.ArgumentParser(description="Phase 4 Step 9B: Core Model 2 (Regularized LightGBM).")
     parser.add_argument("--symbol", default="SOL")
     parser.add_argument("--horizons", default="5m,15m,1h,4h")
+    parser.add_argument("--tracks", default="both", choices=("track1", "track2", "both"))
+    parser.add_argument("--versions", default=None, help="Comma-separated filter e.g. version_a,version_b1")
+    parser.add_argument("--folds", default=None, help="1-indexed fold filter e.g. 1 or 1,2,3")
+    parser.add_argument("--prepared-bundle", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--checkpoint-in", default="", help="Comma-separated prior output dirs to resume from")
+    parser.add_argument("--compare-ref", type=Path, default=None, help="Lightsail reference JSON for Phase 3 parity")
+    parser.add_argument("--verify-hashes", action="store_true")
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
-    parser.add_argument("--min-free-gb", type=float, default=20.0)
+    parser.add_argument("--min-free-gb", type=float, default=5.0)
     args = parser.parse_args(argv)
+
+    if args.out_dir is None and args.prepared_bundle is None:
+        from orb.core.config import get_settings
+
+        data_dir = get_settings().orb_data_dir
+    else:
+        data_dir = args.out_dir or Path("./data")
+
     horizons = tuple(h.strip() for h in args.horizons.split(",") if h.strip())
+    tracks = ("track1", "track2") if args.tracks == "both" else (args.tracks,)
+    versions = tuple(v.strip() for v in args.versions.split(",") if v.strip()) if args.versions else None
+    fold_indices = {int(x.strip()) for x in args.folds.split(",") if x.strip()} if args.folds else None
+    ckpt_ins = tuple(Path(p.strip()) for p in args.checkpoint_in.split(",") if p.strip())
 
     sb = run_all_core_lgbm(
-        data_dir=settings.orb_data_dir,
+        data_dir=data_dir,
         symbol=args.symbol,
         horizons=horizons,
         num_threads=args.threads,
         resume=not args.no_resume,
         min_free_gb=args.min_free_gb,
+        prepared_bundle_dir=args.prepared_bundle,
+        out_dir=args.out_dir,
+        checkpoint_in_dirs=ckpt_ins,
+        tracks=tracks,
+        versions=versions,
+        fold_indices=fold_indices,
+        verify_hashes=args.verify_hashes,
+        compare_ref_path=args.compare_ref,
         verbose=True,
     )
     print(format_lgbm_scoreboard(sb))
-    print(f"\nSaved scoreboard -> {settings.orb_data_dir / 'research' / 'phase4' / 'models' / 'core_lgbm_scoreboard.json'}")
+    if not sb.get("partial_folds_only"):
+        print(f"\nSaved scoreboard -> {(args.out_dir or data_dir) / 'research' / 'phase4' / 'models' / 'core_lgbm_scoreboard.json'}")
     return 0
 
 
